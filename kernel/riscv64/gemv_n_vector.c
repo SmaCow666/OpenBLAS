@@ -36,6 +36,12 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define VSEV_FLOAT              RISCV_RVV(vse32_v_f32m8)
 #define VSSEV_FLOAT             RISCV_RVV(vsse32_v_f32m8)
 #define VFMACCVF_FLOAT          RISCV_RVV(vfmacc_vf_f32m8)
+#define GEMV_BULK               sgemv_n_bulk
+#define SHORT_VL(n)             RISCV_RVV(vsetvl_e32m4)(n)
+#define SHORT_V_T               vfloat32m4_t
+#define SHORT_LOAD              RISCV_RVV(vle32_v_f32m4)
+#define SHORT_STORE             RISCV_RVV(vse32_v_f32m4)
+#define SHORT_FMA               RISCV_RVV(vfmacc_vf_f32m4)
 #else
 #define VSETVL(n)               RISCV_RVV(vsetvl_e64m8)(n)
 #define VSETVLMAX               RISCV_RVV(vsetvlmax_e64m8)()
@@ -45,6 +51,12 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define VSEV_FLOAT              RISCV_RVV(vse64_v_f64m8)
 #define VSSEV_FLOAT             RISCV_RVV(vsse64_v_f64m8)
 #define VFMACCVF_FLOAT          RISCV_RVV(vfmacc_vf_f64m8)
+#define GEMV_BULK               dgemv_n_bulk
+#define SHORT_VL(n)             RISCV_RVV(vsetvl_e64m4)(n)
+#define SHORT_V_T               vfloat64m4_t
+#define SHORT_LOAD              RISCV_RVV(vle64_v_f64m4)
+#define SHORT_STORE             RISCV_RVV(vse64_v_f64m4)
+#define SHORT_FMA               RISCV_RVV(vfmacc_vf_f64m4)
 #endif
 
 /* Number of consecutive columns whose contribution is accumulated while a
@@ -54,7 +66,13 @@ USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
    strength-reduce the pointer increments out of the hot loop. */
 #define GEMV_N_BLOCK            4
 
+#ifdef RISCV64_ZVL256B
+/* Keep the four-column loop's register saves off the short path. */
+static __attribute__((noinline)) int GEMV_BULK(BLASLONG m, BLASLONG n, BLASLONG inc_y,
+    FLOAT alpha, FLOAT *a, BLASLONG lda, FLOAT *x, BLASLONG inc_x, FLOAT *y)
+#else
 int CNAME(BLASLONG m, BLASLONG n, BLASLONG dummy1, FLOAT alpha, FLOAT *a, BLASLONG lda, FLOAT *x, BLASLONG inc_x, FLOAT *y, BLASLONG inc_y, FLOAT *buffer)
+#endif
 {
     if (n < 0) return(0);
 
@@ -192,3 +210,24 @@ int CNAME(BLASLONG m, BLASLONG n, BLASLONG dummy1, FLOAT alpha, FLOAT *a, BLASLO
     }
     return(0);
 }
+
+#ifdef RISCV64_ZVL256B
+int CNAME(BLASLONG m, BLASLONG n, BLASLONG dummy1, FLOAT alpha, FLOAT *a, BLASLONG lda, FLOAT *x, BLASLONG inc_x, FLOAT *y, BLASLONG inc_y, FLOAT *buffer)
+{
+    if (m <= 0 || n <= 0) return 0;
+
+    /* If all rows fit one m4 group, keep y live across all columns.
+       Preserve the rounded alpha*x and the FMA order of each row. */
+    if (inc_y == 1 && SHORT_VL(m) == (size_t)m) {
+        SHORT_V_T out = SHORT_LOAD(y, m);
+        for (BLASLONG j = 0; j < n; ++j) {
+            FLOAT t = alpha * x[j * inc_x];
+            SHORT_V_T col = SHORT_LOAD(a + j * lda, m);
+            out = SHORT_FMA(out, t, col, m);
+        }
+        SHORT_STORE(y, out, m);
+        return 0;
+    }
+    return GEMV_BULK(m, n, inc_y, alpha, a, lda, x, inc_x, y);
+}
+#endif
